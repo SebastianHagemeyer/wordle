@@ -209,6 +209,56 @@ class WordleSolver:
         self.round_idx = 0
         self._pattern_cache = {}
 
+
+    def _one_slot_fork(self):
+        """Return (slot, choices_set) if all candidates only differ at one slot."""
+        if not self.candidates:
+            return None
+        base = self.candidates[0]
+        varying_slots = []
+        for i in range(5):
+            letters = {w[i] for w in self.candidates}
+            if len(letters) > 1:
+                varying_slots.append((i, letters))
+        if len(varying_slots) == 1:
+            i, letters = varying_slots[0]
+            # sanity: other slots identical across all candidates
+            for j in range(5):
+                if j == i: 
+                    continue
+                if {w[j] for w in self.candidates} != {base[j]}:
+                    return None
+            return (i, letters)
+        return None
+
+    def _pick_fork_probe(self, slot, letters_set, max_pack=4):
+        """
+        Choose a non-candidate word that contains as many letters from letters_set
+        as possible, but NOT in the fork slot. Place them in other slots so the
+        correct one lights 'YELLOW'.
+        """
+        best, best_key = "", (-1, -1.0)
+        for w in self.all_words:
+            if w in self.tried or w in self.candidates:
+                continue
+            # don't put one of the fork letters in the forked slot (avoid accidental GREEN)
+            if w[slot] in letters_set:
+                continue
+            pack = sum((ch in letters_set) for ch in set(w))
+            if pack == 0:
+                continue
+            # prefer unique letters & pack more of the fork letters
+            uniq_pen = 0 if len(set(w)) == 5 else 1
+            cov_score = 3*min(pack, max_pack) - 2*uniq_pen
+            if cov_score < 0:
+                continue
+            # tie-break by entropy vs current candidates
+            ent = self._entropy_score(w)
+            key = (cov_score, ent)
+            if key > best_key:
+                best_key, best = key, w
+        return best
+
     # ---- call this ONLY when the game rejects a word ----
     def mark_invalid(self, w: str):
         w = w.lower()
@@ -318,6 +368,17 @@ class WordleSolver:
                 if best:
                     return best
             # if shortwords exhausted, fall through
+
+        # --- NEW: one-slot fork disambiguation ---
+        fork = self._one_slot_fork()
+        if fork:
+            slot, choices = fork
+            # If there are many alternatives at that slot, split aggressively
+            if len(choices) >= 4:
+                probe = self._pick_fork_probe(slot, choices, max_pack=4)
+                if probe:
+                    return probe
+            # else fall through; a candidate guess may be fine
 
         # --- small ambiguous set: keep your probe logic ---
         if force_probe_small and 2 <= n <= 7:
@@ -608,11 +669,12 @@ class App(tk.Tk):
                         break
                     # 1) Send guess to Roblox window
                     #time.sleep(1)
+                    time.sleep(0.05)
                     print("Sending guess:", guess)
                     self.send_guess(guess=guess)
 
                     # 2) Small wait for the game to flip tiles
-                    time.sleep(3)  # tweak if animation is slower/faster
+                    time.sleep(3.5)  # tweak if animation is slower/faster
 
                     # 3) Read colours (pure)
                     grid = self.grab_and_classify()  # 2D labels
@@ -630,6 +692,7 @@ class App(tk.Tk):
                         guess = solver.pick_best()
 
                         for i in range(5):
+                            time.sleep(0.05)
                             insep.press("backspace")
                         continue # try with new guess
 
@@ -642,7 +705,7 @@ class App(tk.Tk):
                     # 5) Check solved or pick next guess
                     if all(c == "GREEN" for c in colours):
                         print(f"Solved in {current_row+1} guesses: {guess}")
-                        time.sleep(3)
+                        time.sleep(0.5)
                         left, top, right, bottom = get_client_bbox(self.roblox_hwnd)
                         cx = (left + right) // 2
                         cy = int((top + bottom) * 0.6)
@@ -653,7 +716,7 @@ class App(tk.Tk):
                         # press and release manually
                         insep.click(cx, cy, button="right", delay=0.05)
                         time.sleep(0.05)
-                        insep.click(cx, cy, button="right", delay=1)
+                        insep.click(cx, cy, button="right", delay=0.05)
                         time.sleep(0.05)
 
                         time.sleep(3)
