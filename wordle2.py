@@ -6,13 +6,14 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk, ImageGrab
 import queue
-from config import YELLOWTARGET, GREYTARGET, GREENTARGET
+from config import YELLOWTARGET, GREYTARGET, GREENTARGET, NWTARGET
 import threading
 import interception as insep   # <- module-level API
 
 from PIL import ImageStat
 from collections import Counter, defaultdict
 
+import string 
 
 # Optional OS integrations
 try:
@@ -31,50 +32,201 @@ except Exception:
 
 
 class WordleSolver:
-    def __init__(self, words):
-        self.all_words = words
+    def __init__(self, all_words: list[str]):
+        """
+        all_words: full list of guessable words (~13k).
+        We'll filter candidates down from this.
+        """
+        self.all_words = [w.strip().lower() for w in all_words if len(w.strip()) == 5]
         self.reset()
+    
+    def _feedback(self, guess: str, answer: str) -> tuple:
+        """
+        Compute Wordle feedback pattern for (guess -> answer).
+        Returns a 5-tuple of ints: 2=GREEN, 1=YELLOW, 0=GREY.
+        Works with duplicates correctly.
+        """
+        res = [0]*5
+        a = list(answer)
+        # Greens
+        for i, g in enumerate(guess):
+            if g == a[i]:
+                res[i] = 2
+                a[i] = None  # consume
+        # Yellows
+        for i, g in enumerate(guess):
+            if res[i] == 0 and g in a:
+                res[i] = 1
+                # consume one occurrence
+                a[a.index(g)] = None
+        return tuple(res)
+    def _entropy_score(self, guess: str) -> float:
+        """
+        Expected information (bits) of 'guess' over current candidates.
+        Higher is better. We evaluate vs *candidates* (the hypotheses).
+        """
+        bucket = defaultdict(int)
+        for ans in self.candidates:
+            bucket[self._feedback(guess, ans)] += 1
+        n = len(self.candidates)
+        H = 0.0
+        for c in bucket.values():
+            p = c / n
+            H -= p * math.log2(p)
+        return H
+    def _discriminators_by_pos(self):
+        """
+        For current self.candidates, return:
+        - by_pos[i]: set of letters that vary at position i (0<freq<len(cands))
+        - global_set: union of by_pos + letters that appear in some but not all words
+        """
+        cands = self.candidates
+        n = len(cands)
+        by_pos = [set() for _ in range(5)]
+        if n <= 1:
+            return by_pos, set()
 
+        # per-position variation
+        for i in range(5):
+            freq = Counter(w[i] for w in cands)
+            by_pos[i] = {ch for ch, f in freq.items() if 0 < f < n}
+
+        # global variation (letters present in some but not all)
+        union = set().union(*map(set, cands))
+        inter = set(cands[0])
+        for w in cands[1:]:
+            inter &= set(w)
+        global_set = (union - inter) | set().union(*by_pos)
+        return by_pos, global_set
+    def _discriminators(self) -> set[str]:
+        """
+        Letters that distinguish current candidates (appear in some but not all).
+        Also includes letters that vary by position.
+        """
+        if not self.candidates:
+            return set()
+        # letters present anywhere
+        union = set().union(*map(set, self.candidates))
+        inter = set(self.candidates[0])
+        for w in self.candidates[1:]:
+            inter &= set(w)
+        varying = union - inter
+
+        # letters that differ by position (e.g., ?=M/C/D/Z at slot 4)
+        by_pos = [Counter(w[i] for w in self.candidates) for i in range(5)]
+        for c in by_pos:
+            varying |= set(k for k,v in c.items() if 0 < v < len(self.candidates))
+        return varying
+    def _pick_probe_cover(self):
+        """
+        Choose a non-candidate probe from all_words that covers the most
+        'discriminator' letters (esp. at varying positions), with 5 unique letters.
+        Never returns a candidate unless there's truly no alternative.
+        """
+        if not self.candidates:
+            return ""
+
+        by_pos, global_diff = self._discriminators_by_pos()
+        # don't waste on known-absent letters
+        global_diff -= self.known_absent
+
+        best, best_key = "", (-1, -1.0)  # (coverage_score, entropy)
+        for w in self.all_words:
+            if w in self.tried:
+                continue
+            if w in self.candidates:
+                # try to avoid burning a candidate in probe mode
+                continue
+            letters = set(w)
+
+            # coverage: letters that actually discriminate the set
+            cov_global = len(letters & global_diff)
+
+            # bonus: letters placed in varying positions (don’t require same slot)
+            cov_pos = 0
+            for i, s in enumerate(by_pos):
+                if s and w[i] in s:
+                    cov_pos += 1
+
+            # prefer 5-unique-letter probes
+            uniq_pen = 0 if len(letters) == 5 else 1
+
+            cov_score = 2*cov_pos + cov_global - 2*uniq_pen
+            if cov_score < 0:
+                continue
+
+            # tie-break by entropy on candidates
+            ent = self._entropy_score(w)
+            key = (cov_score, ent)
+            if key > best_key:
+                best_key, best = key, w
+
+        # If we found none (rare), allow a candidate with best entropy as last resort
+        if not best:
+            pool = [w for w in self.all_words if w not in self.tried]
+            best = max(pool, key=self._entropy_score, default="")
+        return best
     def reset(self):
-        self.candidates = self.all_words[:]     # remaining possible answers
-        self.pos_must   = [None]*5              # exact letter at pos if GREEN
-        self.pos_forbid = [set() for _ in range(5)]  # letters NOT allowed at pos (YELLOW constraints)
-        self.min_counts = Counter()             # min occurrences required for a letter
-        self.max_counts = defaultdict(lambda: 5)  # max occurrences allowed (default “no cap”)
+        self.candidates = self.all_words[:]           # start with all words
+        self.pos_must   = [None]*5
+        self.pos_forbid = [set() for _ in range(5)]
+        self.min_counts = Counter()
+        self.max_counts = defaultdict(lambda: 5)
+
+        self.tried = set()
+        self.known_present = set()
+        self.known_absent  = set()
+
+    # ---- call this ONLY when the game rejects a word ----
+    def mark_invalid(self, w: str):
+        w = w.lower()
+        #self.invalid.add(w)
+        # remove from pools so it will never be proposed again
+        if w in self.candidates:
+            self.candidates = [x for x in self.candidates if x != w]
+        # optional: also drop from the master list to speed future scoring
+        self.all_words = [x for x in self.all_words if x != w]
+
+        try:
+            with open("./invalid.txt", "a", encoding="utf-8") as f:
+                f.write(w + "\n")
+        except Exception as e:
+            print("Could not write invalid.txt:", e)
 
     def apply_feedback(self, guess: str, colours: list[str]):
-        """
-        colours: list of 5 labels: 'GREEN'/'YELLOW'/'GREY'
-        Implements correct Wordle letter-count handling for duplicates.
-        """
-        # 1) Positions
+        guess = guess.lower()
+        # 1. position rules
         for i, (ch, col) in enumerate(zip(guess, colours)):
             if col == "GREEN":
                 self.pos_must[i] = ch
             elif col == "YELLOW":
                 self.pos_forbid[i].add(ch)
 
-        # 2) Counts: find how many of each letter is confirmed present (G+Y)
-        gy_counts = Counter(ch for ch, col in zip(guess, colours) if col in ("GREEN", "YELLOW"))
+        # 2. min counts from G/Y
+        gy_counts = Counter(ch for ch, col in zip(guess, colours) if col in ("GREEN","YELLOW"))
         for ch, c in gy_counts.items():
             if self.min_counts[ch] < c:
                 self.min_counts[ch] = c
 
-        # 3) Max caps: if a letter had any GREY, cap it at the confirmed present count
+        # 3. max caps from GREY
         seen_grey = {ch for ch, col in zip(guess, colours) if col == "GREY"}
         for ch in set(guess):
             if ch in seen_grey:
                 self.max_counts[ch] = min(self.max_counts[ch], gy_counts.get(ch, 0))
 
+        # tracking
+        self.tried.add(guess)
+        self.known_present |= set(gy_counts.keys())
+        for ch in set(guess):
+            if self.max_counts[ch] == 0:
+                self.known_absent.add(ch)
+
     def _ok(self, word: str) -> bool:
-        # position constraints
         for i, must in enumerate(self.pos_must):
             if must is not None and word[i] != must:
                 return False
             if word[i] in self.pos_forbid[i]:
                 return False
-
-        # letter count constraints
         wc = Counter(word)
         for ch, m in self.min_counts.items():
             if wc[ch] < m:
@@ -88,34 +240,71 @@ class WordleSolver:
         self.candidates = [w for w in self.candidates if self._ok(w)]
 
     def _build_freqs(self):
-        # per-position and global letter frequencies on current candidate set
         pos_freq = [Counter() for _ in range(5)]
         glob = Counter()
         for w in self.candidates:
             for i, ch in enumerate(w):
                 pos_freq[i][ch] += 1
-            for ch in set(w):  # unique to encourage diverse letters
+            for ch in set(w):
                 glob[ch] += 1
         return pos_freq, glob
 
-    def pick_best(self) -> str:
-        """
-        Score words by sum of per-position freq + unique-letter global freq.
-        Prefer candidates; fall back to all words to ‘probe’ if many remain.
-        """
-        pos_freq, glob = self._build_freqs()
-        pool = self.candidates if len(self.candidates) <= 500 else self.all_words
+    def _score_word(self, w, pos_freq, glob, mode="exploit"):
+        seen, s = set(), 0
+        for i, ch in enumerate(w):
+            s += pos_freq[i][ch]
+            seen.add(ch)
+        s += sum(glob[ch] for ch in seen)
+        if len(seen) < 5:
+            s *= 0.9 if mode=="explore" else 0.95
+        # in explore mode, reward unseen letters
+        if mode=="explore":
+            unknown = set(string.ascii_lowercase) - self.known_present - self.known_absent
+            s += 0.5 * sum(glob[ch] for ch in (seen & unknown))
+        return s
 
-        def score(w: str):
-            s = 0
-            seen = set()
-            for i, ch in enumerate(w):
-                s += pos_freq[i][ch]
-                seen.add(ch)
-            s += sum(glob[ch] for ch in seen)
-            return s
+    def pick_best(self, probe_threshold_large=50, force_probe_small=True):
+        """
+        - If 2..7 candidates remain and force_probe_small=True:
+            use a *non-candidate* probe that covers the differing letters.
+        - If many candidates (>= probe_threshold_large):
+            entropy over all_words (faster convergence than simple freq).
+        - Else (8..49 or after probing): entropy among candidates, prefer candidates.
+        """
+        n = len(self.candidates)
+        if n == 0:
+            return ""
+        if n == 1:
+            # only one left: play it
+            w = self.candidates[0]
+            return w if w not in self.tried else next((c for c in self.candidates if c not in self.tried), w)
 
-        return max(pool, key=score) if pool else ""
+        # --- small ambiguous set: force a disambiguation probe ---
+        if force_probe_small and 2 <= n <= 7:
+            probe = self._pick_probe_cover()
+            if probe:
+                return probe
+
+        # --- large set: entropy on all_words (explore) ---
+        if n >= probe_threshold_large:
+            pool = (w for w in self.all_words if w not in self.tried)
+            best = max(pool, key=self._entropy_score, default="")
+            return best
+
+        # --- medium set: entropy on candidates, prefer candidates ---
+        best, best_score = "", -1.0
+        for w in self.candidates:
+            if w in self.tried:
+                continue
+            ent = self._entropy_score(w) + 0.1  # small bias for actual candidates
+            if ent > best_score:
+                best, best_score = w, ent
+        if best:
+            return best
+
+        # fallback
+        pool = (w for w in self.all_words if w not in self.tried)
+        return max(pool, key=self._entropy_score, default=self.candidates[0])
 
 # --------- Helpers ---------
 def pil_to_tk(img: Image.Image, max_side=280):
@@ -139,6 +328,7 @@ def classify_rgb(rgb):
         "GREEN": GREENTARGET,
         "YELLOW": YELLOWTARGET,
         "GREY": GREYTARGET,
+        "NOWORD": NWTARGET,
     }
     return min(candidates, key=lambda k: _rgb_dist2(rgb, candidates[k]))
 
@@ -244,7 +434,7 @@ class RegionSelector(tk.Toplevel):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        with open("./words.txt", "r", encoding="utf-8") as f:
+        with open("./14k.txt", "r", encoding="utf-8") as f:
             self.wordlist = [w.strip().lower() for w in f if len(w.strip()) == 5 and w.strip().isalpha()]
             print(self.wordlist[:10])  # Show first 10 words for debug
 
@@ -363,7 +553,7 @@ class App(tk.Tk):
             current_row = 0
 
             # opener = first word in words.txt (you can hardcode a favorite too)
-            guess = self.wordlist[1558]
+            guess = self.wordlist[14753] 
 
             while not self._stop.is_set() and current_row < rows:
                 # 1) Send guess to Roblox window
@@ -379,6 +569,21 @@ class App(tk.Tk):
                 colours = grid[current_row]      # current guess row
 
                 print(f"Row {current_row} guess={guess} colours={colours}")
+
+
+                # 3a) Check for invalid guess 
+                if any(c == "NOWORD" for c in colours):
+                    print("invalid guess")
+                    # find new guess
+                    solver.mark_invalid(guess)
+                    solver.filter_candidates()
+                    guess = solver.pick_best()
+
+                    for i in range(5):
+                        insep.press("backspace")
+                    continue # try with new guess
+
+                # if the guess was legit, update the solver
 
                 # 4) Update constraints and filter
                 solver.apply_feedback(guess, colours)
