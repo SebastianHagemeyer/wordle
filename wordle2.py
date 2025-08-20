@@ -32,7 +32,7 @@ except Exception:
 
 
 class WordleSolver:
-    def __init__(self, all_words: list[str]):
+    def __init__(self, all_words: list[str], shortwords: list[str] = None):
         """
         all_words: full list of guessable words (~13k).
         We'll filter candidates down from this.
@@ -438,6 +438,11 @@ class App(tk.Tk):
             self.wordlist = [w.strip().lower() for w in f if len(w.strip()) == 5 and w.strip().isalpha()]
             print(self.wordlist[:10])  # Show first 10 words for debug
 
+
+        with open("./wordsa.txt", "r", encoding="utf-8") as f:
+            self.wordlistshort = [w.strip().lower() for w in f if len(w.strip()) == 5 and w.strip().isalpha()]
+            #print(self.wordlist[:10])  # Show first 10 words for debug
+
         self.title("Region → Wordle tiles (6×5)")
         self.geometry("1000x800")
 
@@ -549,7 +554,7 @@ class App(tk.Tk):
         print("Worker started.")
         try:
             rows, cols = self.rows.get(), self.cols.get()
-            solver = WordleSolver(self.wordlist)
+            solver = WordleSolver(self.wordlist, self.wordlistshort)
             current_row = 0
 
             # opener = first word in words.txt (you can hardcode a favorite too)
