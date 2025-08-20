@@ -10,6 +10,8 @@ from config import YELLOWTARGET, GREYTARGET, GREENTARGET, NWTARGET
 import threading
 import interception as insep   # <- module-level API
 
+insep.auto_capture_devices()
+
 from PIL import ImageStat
 from collections import Counter, defaultdict
 
@@ -38,28 +40,57 @@ class WordleSolver:
         We'll filter candidates down from this.
         """
         self.all_words = [w.strip().lower() for w in all_words if len(w.strip()) == 5]
+        self.shortwords = [w.strip().lower() for w in shortwords if len(w.strip()) == 5]
         self.reset()
+
+    def _topk_by_freq(self, pool, K=150, mode="explore"):
+        if not pool:
+            return []
+        pos_freq = [Counter() for _ in range(5)]
+        glob = Counter()
+        for w in self.candidates:
+            for i, ch in enumerate(w):
+                pos_freq[i][ch] += 1
+            for ch in set(w):
+                glob[ch] += 1
+
+        unknown = set(string.ascii_lowercase) - self.known_present - self.known_absent
+
+        def cheap_score(w):
+            seen, s = set(), 0
+            for i, ch in enumerate(w):
+                s += pos_freq[i][ch]
+                seen.add(ch)
+            s += sum(glob[ch] for ch in seen)
+            if len(seen) < 5:
+                s *= 0.9 if mode == "explore" else 0.95
+            if mode == "explore":
+                s += 0.5 * sum(glob[ch] for ch in (seen & unknown))
+            return s
+
+        scored = [(cheap_score(w), w) for w in pool if w not in self.tried]
+        scored.sort(reverse=True)
+        return [w for _, w in scored[:min(K, len(scored))]]
     
     def _feedback(self, guess: str, answer: str) -> tuple:
-        """
-        Compute Wordle feedback pattern for (guess -> answer).
-        Returns a 5-tuple of ints: 2=GREEN, 1=YELLOW, 0=GREY.
-        Works with duplicates correctly.
-        """
+        k = (guess, answer)
+        if k in self._pattern_cache:
+            return self._pattern_cache[k]
         res = [0]*5
         a = list(answer)
-        # Greens
         for i, g in enumerate(guess):
             if g == a[i]:
                 res[i] = 2
-                a[i] = None  # consume
-        # Yellows
+                a[i] = None
         for i, g in enumerate(guess):
             if res[i] == 0 and g in a:
                 res[i] = 1
-                # consume one occurrence
                 a[a.index(g)] = None
-        return tuple(res)
+        t = tuple(res)
+        self._pattern_cache[k] = t
+        return t
+    
+  
     def _entropy_score(self, guess: str) -> float:
         """
         Expected information (bits) of 'guess' over current candidates.
@@ -167,15 +198,16 @@ class WordleSolver:
             best = max(pool, key=self._entropy_score, default="")
         return best
     def reset(self):
-        self.candidates = self.all_words[:]           # start with all words
+        self.candidates = self.all_words[:]
         self.pos_must   = [None]*5
         self.pos_forbid = [set() for _ in range(5)]
         self.min_counts = Counter()
         self.max_counts = defaultdict(lambda: 5)
-
         self.tried = set()
         self.known_present = set()
         self.known_absent  = set()
+        self.round_idx = 0
+        self._pattern_cache = {}
 
     # ---- call this ONLY when the game rejects a word ----
     def mark_invalid(self, w: str):
@@ -220,6 +252,7 @@ class WordleSolver:
         for ch in set(guess):
             if self.max_counts[ch] == 0:
                 self.known_absent.add(ch)
+        self.round_idx += 1
 
     def _ok(self, word: str) -> bool:
         for i, must in enumerate(self.pos_must):
@@ -264,39 +297,47 @@ class WordleSolver:
         return s
 
     def pick_best(self, probe_threshold_large=50, force_probe_small=True):
-        """
-        - If 2..7 candidates remain and force_probe_small=True:
-            use a *non-candidate* probe that covers the differing letters.
-        - If many candidates (>= probe_threshold_large):
-            entropy over all_words (faster convergence than simple freq).
-        - Else (8..49 or after probing): entropy among candidates, prefer candidates.
-        """
         n = len(self.candidates)
         if n == 0:
             return ""
         if n == 1:
-            # only one left: play it
             w = self.candidates[0]
             return w if w not in self.tried else next((c for c in self.candidates if c not in self.tried), w)
 
-        # --- small ambiguous set: force a disambiguation probe ---
+        # --- Rounds 1–2: restrict to shortwords (small opener list) ---
+        if self.round_idx < 2 and self.shortwords:
+            pool = [w for w in self.shortwords if w not in self.tried]
+            if pool:
+                shortlist = self._topk_by_freq(pool, K=min(150, len(pool)), mode="explore")
+                # Entropy only on the shortlist; tiny bias for true candidates
+                best, best_H = "", -1.0
+                for w in shortlist:
+                    H = self._entropy_score(w) + (0.1 if w in self.candidates else 0.0)
+                    if H > best_H:
+                        best, best_H = w, H
+                if best:
+                    return best
+            # if shortwords exhausted, fall through
+
+        # --- small ambiguous set: keep your probe logic ---
         if force_probe_small and 2 <= n <= 7:
             probe = self._pick_probe_cover()
             if probe:
                 return probe
 
-        # --- large set: entropy on all_words (explore) ---
+        # --- large set (≥ probe_threshold_large): shortlist then entropy over shortlist ---
         if n >= probe_threshold_large:
-            pool = (w for w in self.all_words if w not in self.tried)
-            best = max(pool, key=self._entropy_score, default="")
-            return best
+            pool = [w for w in self.all_words if w not in self.tried]
+            shortlist = self._topk_by_freq(pool, K=200, mode="explore")
+            if shortlist:
+                return max(shortlist, key=self._entropy_score)
 
-        # --- medium set: entropy on candidates, prefer candidates ---
+        # --- medium set: entropy among candidates (bias for candidates) ---
         best, best_score = "", -1.0
         for w in self.candidates:
             if w in self.tried:
                 continue
-            ent = self._entropy_score(w) + 0.1  # small bias for actual candidates
+            ent = self._entropy_score(w) + 0.1
             if ent > best_score:
                 best, best_score = w, ent
         if best:
@@ -305,6 +346,7 @@ class WordleSolver:
         # fallback
         pool = (w for w in self.all_words if w not in self.tried)
         return max(pool, key=self._entropy_score, default=self.candidates[0])
+
 
 # --------- Helpers ---------
 def pil_to_tk(img: Image.Image, max_side=280):
@@ -503,7 +545,7 @@ class App(tk.Tk):
         ttk.Label(left, text="Selected Region").pack(anchor="w")
         self.region_label = ttk.Label(left)
         self.region_label.pack(fill="both", expand=True, pady=6)
-        panes.add(left, weight=1)
+        #panes.add(left, weight=1)
 
         # Right: tiles (scrollable)
         right = ttk.Frame(panes)
@@ -553,62 +595,80 @@ class App(tk.Tk):
         """
         print("Worker started.")
         try:
-            rows, cols = self.rows.get(), self.cols.get()
-            solver = WordleSolver(self.wordlist, self.wordlistshort)
-            current_row = 0
+            while not self._stop.is_set():
+                rows, cols = self.rows.get(), self.cols.get()
+                solver = WordleSolver(self.wordlist, self.wordlistshort)
+                current_row = 0
 
-            # opener = first word in words.txt (you can hardcode a favorite too)
-            guess = self.wordlist[14753] 
+                # opener = first word in words.txt (you can hardcode a favorite too)
+                guess = self.wordlist[14753] 
 
-            while not self._stop.is_set() and current_row < rows:
-                # 1) Send guess to Roblox window
-                #time.sleep(1)
-                print("Sending guess:", guess)
-                self.send_guess(guess=guess)
+                while current_row < rows:
+                    if self._stop.is_set():
+                        break
+                    # 1) Send guess to Roblox window
+                    #time.sleep(1)
+                    print("Sending guess:", guess)
+                    self.send_guess(guess=guess)
 
-                # 2) Small wait for the game to flip tiles
-                time.sleep(3)  # tweak if animation is slower/faster
+                    # 2) Small wait for the game to flip tiles
+                    time.sleep(3)  # tweak if animation is slower/faster
 
-                # 3) Read colours (pure)
-                grid = self.grab_and_classify()  # 2D labels
-                colours = grid[current_row]      # current guess row
+                    # 3) Read colours (pure)
+                    grid = self.grab_and_classify()  # 2D labels
+                    colours = grid[current_row]      # current guess row
 
-                print(f"Row {current_row} guess={guess} colours={colours}")
+                    print(f"Row {current_row} guess={guess} colours={colours}")
 
 
-                # 3a) Check for invalid guess 
-                if any(c == "NOWORD" for c in colours):
-                    print("invalid guess")
-                    # find new guess
-                    solver.mark_invalid(guess)
+                    # 3a) Check for invalid guess 
+                    if any(c == "NOWORD" for c in colours):
+                        print("invalid guess")
+                        # find new guess
+                        solver.mark_invalid(guess)
+                        solver.filter_candidates()
+                        guess = solver.pick_best()
+
+                        for i in range(5):
+                            insep.press("backspace")
+                        continue # try with new guess
+
+                    # if the guess was legit, update the solver
+
+                    # 4) Update constraints and filter
+                    solver.apply_feedback(guess, colours)
                     solver.filter_candidates()
-                    guess = solver.pick_best()
 
-                    for i in range(5):
-                        insep.press("backspace")
-                    continue # try with new guess
+                    # 5) Check solved or pick next guess
+                    if all(c == "GREEN" for c in colours):
+                        print(f"Solved in {current_row+1} guesses: {guess}")
+                        time.sleep(3)
+                        left, top, right, bottom = get_client_bbox(self.roblox_hwnd)
+                        cx = (left + right) // 2
+                        cy = int((top + bottom) * 0.6)
+                        # move first (absolute coords relative to screen)
+                        # move to coordinate
+                        insep.move_to(cx, cy)
+                        time.sleep(0.05)
+                        # press and release manually
+                        insep.click(cx, cy, button="right", delay=0.05)
+                        time.sleep(0.05)
+                        insep.click(cx, cy, button="right", delay=1)
+                        time.sleep(0.05)
 
-                # if the guess was legit, update the solver
+                        time.sleep(3)
+                        break
 
-                # 4) Update constraints and filter
-                solver.apply_feedback(guess, colours)
-                solver.filter_candidates()
+                    next_guess = solver.pick_best()
+                    if not next_guess:
+                        print("No candidates left. Stopping.")
+                        break
 
-                # 5) Check solved or pick next guess
-                if all(c == "GREEN" for c in colours):
-                    print(f"Solved in {current_row+1} guesses: {guess}")
-                    break
+                    guess = next_guess
+                    current_row += 1
 
-                next_guess = solver.pick_best()
-                if not next_guess:
-                    print("No candidates left. Stopping.")
-                    break
-
-                guess = next_guess
-                current_row += 1
-
-                # light pacing
-                time.sleep(0.2)
+                    # light pacing
+                    time.sleep(0.2)
 
 
 
