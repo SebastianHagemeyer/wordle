@@ -32,46 +32,53 @@ except Exception:
     pyautogui = None
     PYAUTO_OK = False
 
+### WORDLE SOLVER ###
+
 
 class WordleSolver:
-    def __init__(self, all_words: list[str], shortwords: list[str] = None):
-        """
-        all_words: full list of guessable words (~13k).
-        We'll filter candidates down from this.
-        """
-        self.all_words = [w.strip().lower() for w in all_words if len(w.strip()) == 5]
-        self.shortwords = [w.strip().lower() for w in shortwords if len(w.strip()) == 5]
+    """
+    Strategy:
+      - Objective: minimise expected remaining candidates (ER), tie-break by worst case
+      - Early rounds: no duplicates, avoid letters outside candidate union
+      - Fork probes: disambiguate 1- or 2-slot forks with off-slot YELLOW tests
+      - Strict duplicate caps; enforce max_counts >= min_counts after every feedback
+      - Safe fallback if pool ever empties due to list/semantics mismatch
+    """
+
+    def __init__(self, all_words: list[str], shortwords: list[str] = None,
+                 shortlist_k_large: int = 200, shortlist_k_round2: int = 150):
+        self.all_words  = [w.strip().lower() for w in all_words if len(w.strip()) == 5 and w.strip().isalpha()]
+        self.shortwords = [w.strip().lower() for w in (shortwords or []) if len(w.strip()) == 5 and w.strip().isalpha()]
+        self.k_large    = shortlist_k_large
+        self.k_r2       = shortlist_k_round2
         self.reset()
 
-    def _topk_by_freq(self, pool, K=150, mode="explore"):
-        if not pool:
-            return []
-        pos_freq = [Counter() for _ in range(5)]
-        glob = Counter()
-        for w in self.candidates:
-            for i, ch in enumerate(w):
-                pos_freq[i][ch] += 1
-            for ch in set(w):
-                glob[ch] += 1
+    # ---------- state ----------
+    def reset(self):
+        self.candidates     = self.all_words[:]
+        self.pos_must       = [None]*5
+        self.pos_forbid     = [set() for _ in range(5)]
+        self.min_counts     = Counter()
+        self.max_counts     = defaultdict(lambda: 5)
+        self.tried          = set()
+        self.known_present  = set()
+        self.known_absent   = set()
+        self.round_idx      = 0
+        self._pattern_cache = {}
 
-        unknown = set(string.ascii_lowercase) - self.known_present - self.known_absent
+    # ---------- helpers ----------
+    def _cand_union(self):
+        return set().union(*map(set, self.candidates)) if self.candidates else set()
 
-        def cheap_score(w):
-            seen, s = set(), 0
-            for i, ch in enumerate(w):
-                s += pos_freq[i][ch]
-                seen.add(ch)
-            s += sum(glob[ch] for ch in seen)
-            if len(seen) < 5:
-                s *= 0.9 if mode == "explore" else 0.95
-            if mode == "explore":
-                s += 0.5 * sum(glob[ch] for ch in (seen & unknown))
-            return s
+    def _yellow_pairs(self):
+        return {(i, ch) for i, forb in enumerate(self.pos_forbid) for ch in forb}
 
-        scored = [(cheap_score(w), w) for w in pool if w not in self.tried]
-        scored.sort(reverse=True)
-        return [w for _, w in scored[:min(K, len(scored))]]
-    
+    def _dup_count(self, w: str) -> int:
+        return 5 - len(set(w))
+
+    def _satisfied_letters_in(self, w: str) -> int:
+        return sum(1 for ch in set(w) if self.max_counts[ch] == self.min_counts[ch] and self.min_counts[ch] > 0)
+
     def _feedback(self, guess: str, answer: str) -> tuple:
         k = (guess, answer)
         if k in self._pattern_cache:
@@ -80,223 +87,52 @@ class WordleSolver:
         a = list(answer)
         for i, g in enumerate(guess):
             if g == a[i]:
-                res[i] = 2
-                a[i] = None
+                res[i] = 2; a[i] = None
         for i, g in enumerate(guess):
             if res[i] == 0 and g in a:
-                res[i] = 1
-                a[a.index(g)] = None
-        t = tuple(res)
-        self._pattern_cache[k] = t
-        return t
-    
-  
-    def _entropy_score(self, guess: str) -> float:
-        """
-        Expected information (bits) of 'guess' over current candidates.
-        Higher is better. We evaluate vs *candidates* (the hypotheses).
-        """
-        bucket = defaultdict(int)
+                res[i] = 1; a[a.index(g)] = None
+        t = tuple(res); self._pattern_cache[k] = t; return t
+
+    def _bucket_counts(self, guess: str):
+        b = defaultdict(int)
         for ans in self.candidates:
-            bucket[self._feedback(guess, ans)] += 1
-        n = len(self.candidates)
-        H = 0.0
-        for c in bucket.values():
-            p = c / n
-            H -= p * math.log2(p)
-        return H
-    def _discriminators_by_pos(self):
-        """
-        For current self.candidates, return:
-        - by_pos[i]: set of letters that vary at position i (0<freq<len(cands))
-        - global_set: union of by_pos + letters that appear in some but not all words
-        """
-        cands = self.candidates
-        n = len(cands)
-        by_pos = [set() for _ in range(5)]
-        if n <= 1:
-            return by_pos, set()
+            b[self._feedback(guess, ans)] += 1
+        return b
 
-        # per-position variation
-        for i in range(5):
-            freq = Counter(w[i] for w in cands)
-            by_pos[i] = {ch for ch, f in freq.items() if 0 < f < n}
+    def _score_with_worstcase(self, guess: str):
+        bucket = self._bucket_counts(guess)
+        n = len(self.candidates) or 1
+        er = sum(c*c for c in bucket.values()) / n           # expected remaining (minimise)
+        worst = max(bucket.values()) if bucket else 0         # worst-case remaining (minimise)
+        dup_pen = self._dup_count(guess)
+        sat_pen = self._satisfied_letters_in(guess)
+        # return a tuple; max() prefers larger → we negate costs and subtract soft penalties
+        return (-er - 0.25*dup_pen - 0.1*sat_pen, -worst, -dup_pen)
 
-        # global variation (letters present in some but not all)
-        union = set().union(*map(set, cands))
-        inter = set(cands[0])
-        for w in cands[1:]:
-            inter &= set(w)
-        global_set = (union - inter) | set().union(*by_pos)
-        return by_pos, global_set
-    def _discriminators(self) -> set[str]:
-        """
-        Letters that distinguish current candidates (appear in some but not all).
-        Also includes letters that vary by position.
-        """
-        if not self.candidates:
-            return set()
-        # letters present anywhere
-        union = set().union(*map(set, self.candidates))
-        inter = set(self.candidates[0])
-        for w in self.candidates[1:]:
-            inter &= set(w)
-        varying = union - inter
-
-        # letters that differ by position (e.g., ?=M/C/D/Z at slot 4)
-        by_pos = [Counter(w[i] for w in self.candidates) for i in range(5)]
-        for c in by_pos:
-            varying |= set(k for k,v in c.items() if 0 < v < len(self.candidates))
-        return varying
-    def _pick_probe_cover(self):
-        """
-        Choose a non-candidate probe from all_words that covers the most
-        'discriminator' letters (esp. at varying positions), with 5 unique letters.
-        Never returns a candidate unless there's truly no alternative.
-        """
-        if not self.candidates:
-            return ""
-
-        by_pos, global_diff = self._discriminators_by_pos()
-        # don't waste on known-absent letters
-        global_diff -= self.known_absent
-
-        best, best_key = "", (-1, -1.0)  # (coverage_score, entropy)
-        for w in self.all_words:
-            if w in self.tried:
-                continue
-            if w in self.candidates:
-                # try to avoid burning a candidate in probe mode
-                continue
-            letters = set(w)
-
-            # coverage: letters that actually discriminate the set
-            cov_global = len(letters & global_diff)
-
-            # bonus: letters placed in varying positions (don’t require same slot)
-            cov_pos = 0
-            for i, s in enumerate(by_pos):
-                if s and w[i] in s:
-                    cov_pos += 1
-
-            # prefer 5-unique-letter probes
-            uniq_pen = 0 if len(letters) == 5 else 1
-
-            cov_score = 2*cov_pos + cov_global - 2*uniq_pen
-            if cov_score < 0:
-                continue
-
-            # tie-break by entropy on candidates
-            ent = self._entropy_score(w)
-            key = (cov_score, ent)
-            if key > best_key:
-                best_key, best = key, w
-
-        # If we found none (rare), allow a candidate with best entropy as last resort
-        if not best:
-            pool = [w for w in self.all_words if w not in self.tried]
-            best = max(pool, key=self._entropy_score, default="")
-        return best
-    def reset(self):
-        self.candidates = self.all_words[:]
-        self.pos_must   = [None]*5
-        self.pos_forbid = [set() for _ in range(5)]
-        self.min_counts = Counter()
-        self.max_counts = defaultdict(lambda: 5)
-        self.tried = set()
-        self.known_present = set()
-        self.known_absent  = set()
-        self.round_idx = 0
-        self._pattern_cache = {}
-
-
-    def _one_slot_fork(self):
-        """Return (slot, choices_set) if all candidates only differ at one slot."""
-        if not self.candidates:
-            return None
-        base = self.candidates[0]
-        varying_slots = []
-        for i in range(5):
-            letters = {w[i] for w in self.candidates}
-            if len(letters) > 1:
-                varying_slots.append((i, letters))
-        if len(varying_slots) == 1:
-            i, letters = varying_slots[0]
-            # sanity: other slots identical across all candidates
-            for j in range(5):
-                if j == i: 
-                    continue
-                if {w[j] for w in self.candidates} != {base[j]}:
-                    return None
-            return (i, letters)
-        return None
-
-    def _pick_fork_probe(self, slot, letters_set, max_pack=4):
-        """
-        Choose a non-candidate word that contains as many letters from letters_set
-        as possible, but NOT in the fork slot. Place them in other slots so the
-        correct one lights 'YELLOW'.
-        """
-        best, best_key = "", (-1, -1.0)
-        for w in self.all_words:
-            if w in self.tried or w in self.candidates:
-                continue
-            # don't put one of the fork letters in the forked slot (avoid accidental GREEN)
-            if w[slot] in letters_set:
-                continue
-            pack = sum((ch in letters_set) for ch in set(w))
-            if pack == 0:
-                continue
-            # prefer unique letters & pack more of the fork letters
-            uniq_pen = 0 if len(set(w)) == 5 else 1
-            cov_score = 3*min(pack, max_pack) - 2*uniq_pen
-            if cov_score < 0:
-                continue
-            # tie-break by entropy vs current candidates
-            ent = self._entropy_score(w)
-            key = (cov_score, ent)
-            if key > best_key:
-                best_key, best = key, w
-        return best
-
-    # ---- call this ONLY when the game rejects a word ----
-    def mark_invalid(self, w: str):
-        w = w.lower()
-        #self.invalid.add(w)
-        # remove from pools so it will never be proposed again
-        if w in self.candidates:
-            self.candidates = [x for x in self.candidates if x != w]
-        # optional: also drop from the master list to speed future scoring
-        self.all_words = [x for x in self.all_words if x != w]
-
-        try:
-            with open("./invalid.txt", "a", encoding="utf-8") as f:
-                f.write(w + "\n")
-        except Exception as e:
-            print("Could not write invalid.txt:", e)
-
+    # ---------- constraints ----------
     def apply_feedback(self, guess: str, colours: list[str]):
         guess = guess.lower()
-        # 1. position rules
         for i, (ch, col) in enumerate(zip(guess, colours)):
             if col == "GREEN":
                 self.pos_must[i] = ch
-            elif col == "YELLOW":
+            elif col == "YELLOW" and self.pos_must[i] != ch:
                 self.pos_forbid[i].add(ch)
 
-        # 2. min counts from G/Y
         gy_counts = Counter(ch for ch, col in zip(guess, colours) if col in ("GREEN","YELLOW"))
         for ch, c in gy_counts.items():
             if self.min_counts[ch] < c:
                 self.min_counts[ch] = c
 
-        # 3. max caps from GREY
         seen_grey = {ch for ch, col in zip(guess, colours) if col == "GREY"}
         for ch in set(guess):
             if ch in seen_grey:
                 self.max_counts[ch] = min(self.max_counts[ch], gy_counts.get(ch, 0))
 
-        # tracking
+        # invariant: never allow max < min
+        for ch in set(self.min_counts) | set(self.max_counts):
+            if self.max_counts[ch] < self.min_counts[ch]:
+                self.max_counts[ch] = self.min_counts[ch]
+
         self.tried.add(guess)
         self.known_present |= set(gy_counts.keys())
         for ch in set(guess):
@@ -306,108 +142,219 @@ class WordleSolver:
 
     def _ok(self, word: str) -> bool:
         for i, must in enumerate(self.pos_must):
-            if must is not None and word[i] != must:
-                return False
-            if word[i] in self.pos_forbid[i]:
-                return False
+            if must is not None and word[i] != must: return False
+            if word[i] in self.pos_forbid[i]: return False
         wc = Counter(word)
         for ch, m in self.min_counts.items():
-            if wc[ch] < m:
-                return False
+            if wc[ch] < m: return False
         for ch, M in self.max_counts.items():
-            if wc[ch] > M:
-                return False
+            if wc[ch] > M: return False
         return True
 
     def filter_candidates(self):
-        self.candidates = [w for w in self.candidates if self._ok(w)]
+        kept = [w for w in self.candidates if self._ok(w)]
+        if kept:
+            self.candidates = kept
+            return
+        # soft recovery (for weird clones): keep pos + mins only
+        def ok_soft(word):
+            for i, must in enumerate(self.pos_must):
+                if must is not None and word[i] != must: return False
+                if word[i] in self.pos_forbid[i]: return False
+            wc = Counter(word)
+            for ch, m in self.min_counts.items():
+                if wc[ch] < m: return False
+            return True
+        recovered = [w for w in self.all_words if ok_soft(w)]
+        if recovered:
+            for ch in set(self.min_counts) | set(self.max_counts):
+                if self.max_counts[ch] < self.min_counts[ch]:
+                    self.max_counts[ch] = self.min_counts[ch]
+            self.candidates = recovered
+        else:
+            self.candidates = []
 
-    def _build_freqs(self):
-        pos_freq = [Counter() for _ in range(5)]
-        glob = Counter()
+    # ---------- shortlists & probes ----------
+    def _topk_by_freq(self, pool, K=150, mode="explore"):
+        if not pool: return []
+        cand_union = self._cand_union()
+        yellow_pairs = self._yellow_pairs()
+
+        pos_freq = [Counter() for _ in range(5)]; glob = Counter()
         for w in self.candidates:
             for i, ch in enumerate(w):
+                if self.max_counts[ch] == self.min_counts[ch] and self.min_counts[ch] > 0: continue
                 pos_freq[i][ch] += 1
             for ch in set(w):
+                if self.max_counts[ch] == self.min_counts[ch] and self.min_counts[ch] > 0: continue
                 glob[ch] += 1
-        return pos_freq, glob
+        unknown = set(string.ascii_lowercase) - self.known_present - self.known_absent
 
-    def _score_word(self, w, pos_freq, glob, mode="exploit"):
-        seen, s = set(), 0
-        for i, ch in enumerate(w):
-            s += pos_freq[i][ch]
-            seen.add(ch)
-        s += sum(glob[ch] for ch in seen)
-        if len(seen) < 5:
-            s *= 0.9 if mode=="explore" else 0.95
-        # in explore mode, reward unseen letters
-        if mode=="explore":
-            unknown = set(string.ascii_lowercase) - self.known_present - self.known_absent
-            s += 0.5 * sum(glob[ch] for ch in (seen & unknown))
-        return s
+        def cheap_score(w):
+            if sum(ch in cand_union for ch in set(w)) < (4 if self.round_idx < 2 else 3): return -1e9
+            if self.round_idx < 2 and self._dup_count(w) > 0: return -1e9
+            yellow_pen = sum(1 for i, ch in enumerate(w) if (i, ch) in yellow_pairs)
+            seen, s = set(), 0.0
+            for i, ch in enumerate(w):
+                s += pos_freq[i][ch]; seen.add(ch)
+            s += sum(glob[ch] for ch in seen)
+            if len(seen) < 5: s *= (0.9 if mode=="explore" else 0.95)
+            if mode=="explore": s += 0.6 * sum(glob[ch] for ch in (seen & unknown))
+            s -= 6.0*yellow_pen - 3.0*self._dup_count(w) - 1.5*self._satisfied_letters_in(w)
+            return s
 
+        scored = [(cheap_score(w), w) for w in pool if w not in self.tried]
+        scored.sort(reverse=True)
+        return [w for _, w in scored[:min(K, len(scored))]]
+
+    def _slot_options(self):
+        if not self.candidates: return [set() for _ in range(5)]
+        opts = [set() for _ in range(5)]
+        for w in self.candidates:
+            for i,ch in enumerate(w): opts[i].add(ch)
+        return opts
+
+    def _one_slot_fork(self):
+        if not self.candidates: return None
+        base = self.candidates[0]; varying=[]
+        for i in range(5):
+            letters = {w[i] for w in self.candidates}
+            if len(letters) > 1: varying.append((i, letters))
+        if len(varying)==1:
+            i, letters = varying[0]
+            for j in range(5):
+                if j==i: continue
+                if {w[j] for w in self.candidates} != {base[j]}: return None
+            return (i, letters)
+        return None
+
+    def _pick_fork_probe(self, slot, letters_set, max_pack=4):
+        best, best_key = "", (-1,)
+        for w in self.all_words:
+            if w in self.tried or w in self.candidates: continue
+            if self._dup_count(w)>0: continue
+            if w[slot] in letters_set: continue
+            if any(w.count(ch) > self.max_counts[ch] for ch in set(w)): continue
+            pack = sum((ch in letters_set) for ch in set(w))
+            if pack==0: continue
+            uniq = len(set(w))==5
+            cov = 3*min(pack,max_pack) + (1 if uniq else 0)
+            key = (cov,) + self._score_with_worstcase(w)
+            if key>best_key: best_key, best = key, w
+        return best
+
+    def _pick_multi_fork_probe(self, open_slots, opts, max_pack_per_slot=3):
+        targets=set()
+        for i in open_slots:
+            for ch in list(opts[i])[:max_pack_per_slot]: targets.add(ch)
+        best, best_key = "", (-1,)
+        for w in self.all_words:
+            if w in self.tried or w in self.candidates: continue
+            if self._dup_count(w)>0: continue
+            if any(w[i] in opts[i] for i in open_slots): continue
+            if any(w.count(ch) > self.max_counts[ch] for ch in set(w)): continue
+            L=set(w); pack=len(L & targets)
+            if pack==0: continue
+            cov = 3*pack + (1 if len(L)==5 else 0)
+            key = (cov,) + self._score_with_worstcase(w)
+            if key>best_key: best_key, best = key, w
+        return best
+
+    def _pick_probe_cover(self):
+        if not self.candidates: return ""
+        cand_union = self._cand_union(); yellow_pairs = self._yellow_pairs()
+        cands = self.candidates; n=len(cands)
+        by_pos=[set() for _ in range(5)]
+        for i in range(5):
+            freq = Counter(w[i] for w in cands)
+            by_pos[i] = {ch for ch,f in freq.items() if 0 < f < n}
+        union=set().union(*map(set,cands)); inter=set(cands[0])
+        for w in cands[1:]: inter &= set(w)
+        global_diff=(union - inter) | set().union(*by_pos); global_diff -= self.known_absent
+
+        best, best_key = "", (-1,)
+        for w in self.all_words:
+            if w in self.tried or w in self.candidates: continue
+            if sum(ch in cand_union for ch in set(w)) < 3: continue
+            if any((i,ch) in yellow_pairs for i,ch in enumerate(w)): continue
+            L=set(w)
+            cov_global=len(L & global_diff)
+            cov_pos=sum(1 for i,s in enumerate(by_pos) if s and w[i] in s)
+            uniq = len(L)==5
+            cov = 2*cov_pos + cov_global + (1 if uniq else 0)
+            key = (cov,) + self._score_with_worstcase(w)
+            if key>best_key: best_key, best = key, w
+        if best: return best
+        pool=[w for w in self.all_words if w not in self.tried]
+        return max(pool, key=self._score_with_worstcase, default="")
+
+    # ---------- main decision ----------
     def pick_best(self, probe_threshold_large=50, force_probe_small=True):
         n = len(self.candidates)
-        if n == 0:
-            return ""
-        if n == 1:
-            w = self.candidates[0]
+        if n==0: return ""
+        if n==1:
+            w=self.candidates[0]
             return w if w not in self.tried else next((c for c in self.candidates if c not in self.tried), w)
 
-        # --- Rounds 1–2: restrict to shortwords (small opener list) ---
+        # rounds 1–2: curated small list, no duplicates
         if self.round_idx < 2 and self.shortwords:
-            pool = [w for w in self.shortwords if w not in self.tried]
+            pool=[w for w in self.shortwords if w not in self.tried and self._dup_count(w)==0]
             if pool:
-                shortlist = self._topk_by_freq(pool, K=min(150, len(pool)), mode="explore")
-                # Entropy only on the shortlist; tiny bias for true candidates
-                best, best_H = "", -1.0
-                for w in shortlist:
-                    H = self._entropy_score(w) + (0.1 if w in self.candidates else 0.0)
-                    if H > best_H:
-                        best, best_H = w, H
-                if best:
-                    return best
-            # if shortwords exhausted, fall through
+                shortlist=self._topk_by_freq(pool, K=min(self.k_r2,len(pool)), mode="explore")
+                if shortlist: return max(shortlist, key=self._score_with_worstcase)
 
-        # --- NEW: one-slot fork disambiguation ---
-        fork = self._one_slot_fork()
+        # fork probes
+        fork=self._one_slot_fork()
         if fork:
             slot, choices = fork
-            # If there are many alternatives at that slot, split aggressively
-            if len(choices) >= 4:
+            if len(choices) <= 6:
+                cand_pool = [w for w in self.candidates if w not in self.tried]
+                if cand_pool:
+                    return max(cand_pool, key=self._score_with_worstcase)
+            else:
                 probe = self._pick_fork_probe(slot, choices, max_pack=4)
-                if probe:
+                if probe: 
                     return probe
-            # else fall through; a candidate guess may be fine
 
-        # --- small ambiguous set: keep your probe logic ---
+
+        opts=self._slot_options()
+        open_slots=[i for i,s in enumerate(opts) if len(s)>1]
+        fixed_slots=5-len(open_slots)
+        if fixed_slots>=3 and 1<=len(open_slots)<=2:
+            probe=self._pick_multi_fork_probe(open_slots, opts, max_pack_per_slot=4)
+            if probe: return probe
+
+        # small ambiguous set: targeted probe
         if force_probe_small and 2 <= n <= 7:
-            probe = self._pick_probe_cover()
-            if probe:
-                return probe
+            probe=self._pick_probe_cover()
+            if probe: return probe
 
-        # --- large set (≥ probe_threshold_large): shortlist then entropy over shortlist ---
+        # large set: shortlist with guards, then choose by ER/worst-case
         if n >= probe_threshold_large:
-            pool = [w for w in self.all_words if w not in self.tried]
-            shortlist = self._topk_by_freq(pool, K=200, mode="explore")
-            if shortlist:
-                return max(shortlist, key=self._entropy_score)
+            base=[w for w in self.all_words if w not in self.tried]
+            shortlist=self._topk_by_freq(base, K=self.k_large, mode="explore")
+            if shortlist: return max(shortlist, key=self._score_with_worstcase)
 
-        # --- medium set: entropy among candidates (bias for candidates) ---
-        best, best_score = "", -1.0
+        # medium set: score only candidates
+        best, best_key = "", (-1e9, -1e9, -1e9)
         for w in self.candidates:
-            if w in self.tried:
-                continue
-            ent = self._entropy_score(w) + 0.1
-            if ent > best_score:
-                best, best_score = w, ent
-        if best:
-            return best
+            if w in self.tried: continue
+            key=self._score_with_worstcase(w)
+            if key>best_key: best_key, best = key, w
+        if best: return best
 
         # fallback
-        pool = (w for w in self.all_words if w not in self.tried)
-        return max(pool, key=self._entropy_score, default=self.candidates[0])
+        pool=(w for w in self.all_words if w not in self.tried)
+        return max(pool, key=self._score_with_worstcase, default=self.candidates[0])
 
+    # optional: reject words the game says are invalid
+    def mark_invalid(self, w: str):
+        w=w.lower()
+        if w in self.candidates:
+            self.candidates=[x for x in self.candidates if x!=w]
+        self.all_words=[x for x in self.all_words if x!=w]
+
+# WORDLE SOLVER ENDS HERE
 
 # --------- Helpers ---------
 def pil_to_tk(img: Image.Image, max_side=280):
@@ -662,7 +609,7 @@ class App(tk.Tk):
                 current_row = 0
 
                 # opener = first word in words.txt (you can hardcode a favorite too)
-                guess = self.wordlist[14753] 
+                guess = self.wordlist[16054] 
 
                 while current_row < rows:
                     if self._stop.is_set():
@@ -725,6 +672,7 @@ class App(tk.Tk):
                     next_guess = solver.pick_best()
                     if not next_guess:
                         print("No candidates left. Stopping.")
+                        input("None left. Press Enter to exit.")
                         break
 
                     guess = next_guess
